@@ -6,7 +6,7 @@ Plays YouTube audio in your voice channel with slash commands. Runs in the cloud
 
 | Command | What it does |
 |---|---|
-| `/play <link or search>` | Joins your voice channel and plays, or adds to the queue |
+| `/play <link or search>` | Joins your voice channel and plays, or adds to the queue. Also takes Spotify track, album and playlist links and YouTube playlist links, queueing every song (up to 200) |
 | `/skip` | Skips the current track |
 | `/pause` / `/resume` | Pauses or resumes |
 | `/stop` | Stops and clears the queue |
