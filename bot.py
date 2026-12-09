@@ -2,7 +2,8 @@
 Discord music bot: plays YouTube audio in a voice channel.
 
 Slash commands:
-  /play <url or search>   join your voice channel and play (or queue) a track
+  /play <url or search>   join your voice channel and play (or queue) a track.
+                          Also takes Spotify track/album/playlist links and YouTube playlist links.
   /skip                   skip the current track
   /pause, /resume         pause or resume playback
   /stop                   stop and clear the queue
@@ -20,9 +21,12 @@ import asyncio
 import logging
 import os
 import glob
+import json
+import re
 from collections import deque
 from dataclasses import dataclass, field
 
+import aiohttp
 import discord
 import yt_dlp
 from discord import app_commands
@@ -44,6 +48,7 @@ TOKEN = os.environ["DISCORD_TOKEN"]
 GUILD_ID = os.getenv("GUILD_ID")
 IDLE_DISCONNECT_SECONDS = 60
 DOWNLOAD_TIMEOUT = 180  # give up on a song if YouTube takes longer than this to deliver it
+MAX_PLAYLIST_TRACKS = 200  # most songs one playlist link can add
 DOWNLOAD_DIR = "/tmp/audio"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 YDL_OPTS = {
@@ -109,7 +114,9 @@ async def download(url: str) -> str:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
             if info and "entries" in info:
-                info = next(e for e in info["entries"] if e)
+                info = next((e for e in info["entries"] if e), None)
+                if info is None:
+                    raise RuntimeError("No matching video found on YouTube.")
             path = ydl.prepare_filename(info)
         if not os.path.exists(path):
             matches = glob.glob(os.path.splitext(path)[0] + ".*")
@@ -123,6 +130,130 @@ async def download(url: str) -> str:
         return await asyncio.wait_for(fut, DOWNLOAD_TIMEOUT)
     except asyncio.TimeoutError:
         raise RuntimeError(f"YouTube took over {DOWNLOAD_TIMEOUT} seconds to send it, giving up.")
+
+
+# ---------- Spotify links ----------
+# Spotify's audio can't be played directly, so the bot reads the song names from the public
+# embed page (no login needed) and searches YouTube for each one when it's about to play.
+
+SPOTIFY_RE = re.compile(
+    r"(?:https?://open\.spotify\.com/(?:intl-[a-z-]+/)?(?:embed/)?|spotify:)"
+    r"(track|album|playlist)[/:]([A-Za-z0-9]{22})"
+)
+SPOTIFY_SHORT_RE = re.compile(r"https?://(?:spotify\.link|spotify\.app\.link)/\S+")
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+@dataclass
+class SongInfo:
+    title: str
+    artist: str
+    duration: int | None  # seconds
+
+
+def _find_key(obj, key):
+    """Depth-first search for the first dict value under `key`."""
+    if isinstance(obj, dict):
+        if key in obj:
+            return obj[key]
+        for v in obj.values():
+            found = _find_key(v, key)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _find_key(v, key)
+            if found is not None:
+                return found
+    return None
+
+
+def _artists_text(item: dict) -> str:
+    if item.get("subtitle"):
+        return item["subtitle"].replace("\u00a0", " ")
+    artists = item.get("artists") or []
+    return ", ".join(a.get("name", "") for a in artists if isinstance(a, dict))
+
+
+def _seconds(ms) -> int | None:
+    try:
+        return int(ms) // 1000 if ms else None
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_spotify_embed(html: str) -> tuple[str, list[SongInfo]]:
+    """Pull (collection name, songs) out of a Spotify embed page."""
+    m = re.search(r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
+    if not m:
+        raise RuntimeError("Spotify's page didn't include the song list (they may have changed it).")
+    data = json.loads(m.group(1))
+    entity = _find_key(data, "entity")
+    if not isinstance(entity, dict):
+        raise RuntimeError("Couldn't find the playlist details on Spotify's page.")
+
+    name = entity.get("name") or entity.get("title") or "Spotify"
+    songs = []
+    track_list = entity.get("trackList")
+    if isinstance(track_list, list):  # playlist or album
+        for item in track_list:
+            if not isinstance(item, dict) or not item.get("title"):
+                continue
+            uri = item.get("uri") or ""
+            if uri and not uri.startswith("spotify:track"):
+                continue  # skip podcast episodes and local files
+            songs.append(SongInfo(item["title"], _artists_text(item), _seconds(item.get("duration"))))
+    elif entity.get("type") == "track" or entity.get("name"):  # a single song
+        songs.append(SongInfo(entity.get("name") or entity.get("title"), _artists_text(entity),
+                              _seconds(entity.get("duration"))))
+    if not songs:
+        raise RuntimeError("Spotify's page had no songs in it (is the playlist private or empty?).")
+    return name, songs
+
+
+async def fetch_spotify(url: str) -> tuple[str, list[SongInfo]]:
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout, headers=BROWSER_HEADERS) as session:
+        if SPOTIFY_SHORT_RE.match(url):  # share links like spotify.link/abc redirect to the real one
+            async with session.get(url) as resp:
+                url = str(resp.url)
+                if not SPOTIFY_RE.search(url):
+                    found = SPOTIFY_RE.search(await resp.text())
+                    if not found:
+                        raise RuntimeError("That Spotify share link didn't lead to a song, album, or playlist.")
+                    url = found.group(0)
+        kind, sid = SPOTIFY_RE.search(url).groups()
+        async with session.get(f"https://open.spotify.com/embed/{kind}/{sid}") as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Spotify returned an error ({resp.status}).")
+            html = await resp.text()
+    name, songs = parse_spotify_embed(html)
+    log.info("Spotify %s %s: %d songs from '%s'", kind, sid, len(songs), name)
+    return name, songs
+
+
+# ---------- YouTube playlists ----------
+
+def is_youtube_playlist(url: str) -> bool:
+    return bool(re.search(r"(youtube\.com|youtu\.be)/playlist\?.*list=", url))
+
+
+async def fetch_youtube_playlist(url: str) -> tuple[str, list[dict]]:
+    """List a YouTube playlist's videos quickly, without looking up each one."""
+
+    def run():
+        opts = dict(YDL_OPTS, extract_flat="in_playlist", noplaylist=False,
+                    playlistend=MAX_PLAYLIST_TRACKS, ignore_no_formats_error=True)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        entries = [e for e in (info.get("entries") or []) if e and e.get("id")]
+        return info.get("title") or "YouTube playlist", entries
+
+    return await asyncio.get_running_loop().run_in_executor(None, run)
 
 
 def remove_file(path: str | None):
@@ -283,8 +414,8 @@ async def ensure_voice(interaction: discord.Interaction) -> discord.VoiceClient 
     return vc
 
 
-@bot.tree.command(description="Play a YouTube URL or search term")
-@app_commands.describe(query="YouTube link or what to search for")
+@bot.tree.command(description="Play a song, or queue a Spotify/YouTube playlist")
+@app_commands.describe(query="Search terms, a YouTube link, or a Spotify track/album/playlist link")
 async def play(interaction: discord.Interaction, query: str):
     await interaction.response.defer(thinking=True)
     vc = await ensure_voice(interaction)
@@ -292,6 +423,61 @@ async def play(interaction: discord.Interaction, query: str):
         return
     p = bot.player(interaction.guild)
     p.text_channel = interaction.channel
+
+    query = query.strip()
+    requester = interaction.user.display_name
+
+    # Spotify links and YouTube playlists can add many songs at once.
+    if SPOTIFY_RE.search(query) or SPOTIFY_SHORT_RE.match(query) or is_youtube_playlist(query):
+        try:
+            if is_youtube_playlist(query):
+                name, entries = await fetch_youtube_playlist(query)
+                tracks = [
+                    Track(
+                        title=e.get("title") or "Unknown",
+                        page_url=e.get("url") or f"https://www.youtube.com/watch?v={e['id']}",
+                        duration=e.get("duration"),
+                        requester=requester,
+                    )
+                    for e in entries
+                ]
+            else:
+                name, songs = await fetch_spotify(query)
+                tracks = [
+                    Track(
+                        title=f"{s.artist} - {s.title}" if s.artist else s.title,
+                        # Searched on YouTube only when this song is about to play.
+                        page_url=f"ytsearch1:{s.artist} {s.title} audio",
+                        duration=s.duration,
+                        requester=requester,
+                    )
+                    for s in songs
+                ]
+        except Exception as e:
+            log.exception("Couldn't read link %s", query)
+            await interaction.followup.send(f"Couldn't read that link: {e}")
+            return
+
+        if not tracks:
+            await interaction.followup.send("That link didn't have any playable songs.")
+            return
+        extra = ""
+        if len(tracks) > MAX_PLAYLIST_TRACKS:
+            extra = f" (only the first {MAX_PLAYLIST_TRACKS})"
+            tracks = tracks[:MAX_PLAYLIST_TRACKS]
+        p.queue.extend(tracks)
+        idle = not vc.is_playing() and not vc.is_paused() and p.current is None
+        if len(tracks) == 1:
+            msg = f"**{tracks[0].title}**"
+        else:
+            msg = f"{len(tracks)} songs from **{name}**{extra}"
+        if idle:
+            await interaction.followup.send(f"Queued {msg}. Starting the first one in a few seconds...")
+            await p.play_next()
+        else:
+            p.prefetch()
+            await interaction.followup.send(f"Queued {msg}.")
+        return
 
     try:
         info = await extract(query)
@@ -304,7 +490,7 @@ async def play(interaction: discord.Interaction, query: str):
         title=info.get("title", "Unknown"),
         page_url=info.get("webpage_url") or query,
         duration=info.get("duration"),
-        requester=interaction.user.display_name,
+        requester=requester,
     )
     p.queue.append(track)
 
